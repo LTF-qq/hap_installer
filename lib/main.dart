@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
@@ -211,31 +212,36 @@ class _InstallerPageState extends State<InstallerPage> {
       }
     } catch (_) {}
 
-    // 检测 iOS 设备（仅在 macOS 上支持，且需要 libimobiledevice 工具链）
-    if (Platform.isMacOS && _ideviceIdPath != null) {
+    // 检测 iOS 设备（需要 libimobiledevice 工具链）
+    if (_ideviceIdPath != null) {
       try {
         final ideviceIdExe = _ideviceIdPath!;
-        final toolExists = ideviceIdExe.contains('/')
+        final toolExists = ideviceIdExe.contains(Platform.isWindows ? '\\' : '/')
             ? File(ideviceIdExe).existsSync()
             : true;
         if (toolExists) {
-          // 设置 DYLD_LIBRARY_PATH，确保 bundle 内工具能找到依赖的 dylib
           final exeDir = Directory(Platform.resolvedExecutable).parent.path;
           final env = Map<String, String>.from(Platform.environment);
-          final existingDyld = env['DYLD_LIBRARY_PATH'] ?? '';
-          env['DYLD_LIBRARY_PATH'] = existingDyld.isNotEmpty
-              ? '$exeDir:$existingDyld'
-              : exeDir;
+
+          if (Platform.isMacOS) {
+            // macOS: 设置 DYLD_LIBRARY_PATH，确保 bundle 内工具能找到依赖的 dylib
+            final existingDyld = env['DYLD_LIBRARY_PATH'] ?? '';
+            env['DYLD_LIBRARY_PATH'] = existingDyld.isNotEmpty
+                ? '$exeDir:$existingDyld'
+                : exeDir;
+          } else if (Platform.isWindows) {
+            // Windows: 将 exe 目录加入 PATH，确保能找到依赖的 DLL
+            final existingPath = env['PATH'] ?? '';
+            env['PATH'] = existingPath.isNotEmpty
+                ? '$exeDir;$existingPath'
+                : exeDir;
+          }
 
           final result =
-              await Process.run(
+              await _runIdeviceTool(
                 ideviceIdExe,
                 ['-l'],
-                runInShell: false,
                 environment: env,
-              ).timeout(
-                const Duration(seconds: 5),
-                onTimeout: () => ProcessResult(0, 1, '', 'timeout'),
               );
           if (result.exitCode == 0) {
             final output = result.stdout.toString().trim();
@@ -247,27 +253,29 @@ class _InstallerPageState extends State<InstallerPage> {
                       .where((s) => s.isNotEmpty)) {
                 String name = id;
                 try {
-                  // 优先使用 bundle 内的 ideviceinfo
-                  final bundledInfoExe = p.join(exeDir, 'ideviceinfo');
-                  final brewInfoExe = p.join(
-                    '/opt/homebrew',
-                    'bin',
-                    'ideviceinfo',
-                  );
-                  final infoExe = File(bundledInfoExe).existsSync()
-                      ? bundledInfoExe
-                      : File(brewInfoExe).existsSync()
-                      ? brewInfoExe
+                  // 查找 ideviceinfo 工具
+                  final infoExeName = Platform.isWindows
+                      ? 'ideviceinfo.exe'
                       : 'ideviceinfo';
+                  final bundledInfoExe = p.join(exeDir, infoExeName);
+                  String infoExe = infoExeName;
+                  if (File(bundledInfoExe).existsSync()) {
+                    infoExe = bundledInfoExe;
+                  } else if (Platform.isMacOS) {
+                    final brewInfoExe = p.join(
+                      '/opt/homebrew',
+                      'bin',
+                      'ideviceinfo',
+                    );
+                    infoExe = File(brewInfoExe).existsSync()
+                        ? brewInfoExe
+                        : 'ideviceinfo';
+                  }
                   final nameResult =
-                      await Process.run(
+                      await _runIdeviceTool(
                         infoExe,
                         ['-u', id, '-k', 'DeviceName'],
-                        runInShell: false,
                         environment: env,
-                      ).timeout(
-                        const Duration(seconds: 5),
-                        onTimeout: () => ProcessResult(0, 1, '', 'timeout'),
                       );
                   if (nameResult.exitCode == 0) {
                     final deviceName = nameResult.stdout.toString().trim();
@@ -537,25 +545,32 @@ class _InstallerPageState extends State<InstallerPage> {
     final ipaName = p.basename(ipaPath);
     _updateStatus('正在安装: $ipaName');
 
-    // 设置 DYLD_LIBRARY_PATH，确保 bundle 内的 ideviceinstaller 能找到依赖的 dylib
+    // Set library path for bundled tools to find dependencies
     final exeDir = Directory(Platform.resolvedExecutable).parent.path;
     final env = Map<String, String>.from(Platform.environment);
-    final existingDyld = env['DYLD_LIBRARY_PATH'] ?? '';
-    env['DYLD_LIBRARY_PATH'] = existingDyld.isNotEmpty
-        ? '$exeDir:$existingDyld'
-        : exeDir;
+    if (Platform.isMacOS) {
+      final existingDyld = env['DYLD_LIBRARY_PATH'] ?? '';
+      env['DYLD_LIBRARY_PATH'] = existingDyld.isNotEmpty
+          ? '$exeDir:$existingDyld'
+          : exeDir;
+    } else if (Platform.isWindows) {
+      final existingPath = env['PATH'] ?? '';
+      env['PATH'] = existingPath.isNotEmpty
+          ? '$exeDir;$existingPath'
+          : exeDir;
+    }
 
     List<String> args;
     if (_selectedIosDeviceId != null) {
-      // 新版 ideviceinstaller 使用 install 子命令，-u 指定设备
-      args = ['--udid', _selectedIosDeviceId!, 'install', ipaPath];
+      args = ['-u', _selectedIosDeviceId!, '-i', ipaPath];
     } else {
-      args = ['install', ipaPath];
+      args = ['-i', ipaPath];
     }
-    final result = await Process.run(
+    final result = await _runIdeviceTool(
       _ideviceinstallerPath!,
       args,
       environment: env,
+      timeout: const Duration(minutes: 2),
     );
     final output = result.stdout.toString().trim();
     final err = result.stderr.toString().trim();
@@ -575,6 +590,40 @@ class _InstallerPageState extends State<InstallerPage> {
   void _updateStatus(String msg) {
     if (mounted) {
       setState(() => _status = msg);
+    }
+  }
+
+  /// Run an idevice tool with UTF-8 encoding support on Windows.
+  /// Run an idevice tool with correct encoding on Windows.
+  /// On Windows, idevice tools output in the system code page (e.g. GBK on
+  /// Chinese Windows), but Dart Process.run defaults to UTF-8 decoding.
+  /// We use systemEncoding to properly decode the output.
+  Future<ProcessResult> _runIdeviceTool(
+    String exe,
+    List<String> args, {
+    Map<String, String>? environment,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (Platform.isWindows) {
+      return Process.run(
+        exe,
+        args,
+        environment: environment,
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(
+        timeout,
+        onTimeout: () => ProcessResult(0, 1, '', 'timeout'),
+      );
+    } else {
+      return Process.run(
+        exe, args,
+        runInShell: false,
+        environment: environment,
+      ).timeout(
+        timeout,
+        onTimeout: () => ProcessResult(0, 1, '', 'timeout'),
+      );
     }
   }
 
@@ -864,10 +913,10 @@ class _InstallerPageState extends State<InstallerPage> {
               const Text(
                 '使用说明：\n'
                 '1. 用 USB 连接手机到电脑\n'
-                '2. 手机开启开发者模式和 USB 调试\n'
-                '3. .hap → 鸿蒙设备，.apk → Android 设备，.ipa → iOS 设备\n'
-                '4. .app 包将自动拆解为 .hap 安装\n'
-                '5. iOS 安装需要 libimobiledevice 工具',
+                '2. 鸿蒙/Android：开启开发者模式和 USB 调试\n'
+                '   iOS：点击"信任此电脑"，并安装 Apple 驱动\n'
+                '3. .hap → 鸿蒙，.apk → Android，.ipa → iOS\n'
+                '4. .app 包将自动拆解为 .hap 安装',
                 style: TextStyle(fontSize: 12, color: Colors.grey),
                 textAlign: TextAlign.center,
               ),
